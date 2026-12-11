@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 GREE México 批量发票折扣舍入修正 —— 一键处理脚本
-用法:  python procesar_facturas.py  <原始模版.csv>
+用法:  python3 procesar_facturas.py  <原始模版.csv 或 .xlsx>   (xlsx需: python3 -m pip install openpyxl)
 
 背景: 开票系统会把 Descuento(折扣) 从2位小数自动四舍五入到1位, 产生误差。
 本脚本在【单价只能2位小数】的约束下, 主动把折扣压到1位并调整单价/相关行,
@@ -38,8 +38,32 @@ def classify(C,Dc):
     if Dc==0 or Dc%10==0: return 'nochange'
     return 'A' if Dc%gcd(10,C)==0 else 'B'
 
+def read_table(path):
+    """读取 .csv 或 .xlsx(第一个工作表, 首行为表头), 全部按文本处理。"""
+    if not path.lower().endswith('.xlsx'):
+        return pd.read_csv(path,dtype=str,keep_default_na=False)
+    try:
+        from openpyxl import load_workbook
+    except ImportError:
+        sys.exit("读取 .xlsx 需要 openpyxl:  python3 -m pip install openpyxl")
+    def cell(v):
+        if v is None: return ''
+        if isinstance(v,bool): return 'TRUE' if v else 'FALSE'
+        if isinstance(v,int): return str(v)
+        if isinstance(v,float):
+            t=float('%.13g'%v); return str(int(t)) if t==int(t) else repr(t)
+        return str(v)
+    wb=load_workbook(path,data_only=True,read_only=True)
+    rows=[[cell(v) for v in r] for r in wb.worksheets[0].iter_rows(values_only=True)]
+    rows=[r for r in rows if any(x.strip() for x in r)]
+    if not rows: sys.exit("文件为空")
+    header=rows[0]
+    while header and not header[-1].strip(): header.pop()
+    data=[(r+['']*len(header))[:len(header)] for r in rows[1:]]
+    return pd.DataFrame(data,columns=header,dtype=str)
+
 def main(path):
-    df=pd.read_csv(path,dtype=str,keep_default_na=False)
+    df=read_table(path)
     out=df.copy()
 
     # ---------- 要求1: 公式校验 ----------

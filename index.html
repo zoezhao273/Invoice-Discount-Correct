@@ -102,9 +102,9 @@
 
   <label class="drop" id="drop">
     <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 16V4M12 4L7 9M12 4l5 5"/><path d="M4 15v3a2 2 0 002 2h12a2 2 0 002-2v-3"/></svg>
-    <p class="big">Drop your CSV here, or click to choose</p>
-    <p class="small">Accepts the invoice template exported as .csv</p>
-    <input type="file" id="file" accept=".csv,text/csv">
+    <p class="big">Drop your CSV or Excel (.xlsx) here, or click to choose</p>
+    <p class="small">Accepts the invoice template as .csv or .xlsx</p>
+    <input type="file" id="file" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
   </label>
 
   <div class="err" id="err"></div>
@@ -144,7 +144,7 @@
     </div>
   </details>
 
-  <footer>Runs locally · offline · v1.1</footer>
+  <footer>Runs locally · offline · v1.2</footer>
 </div>
 
 <script>
@@ -260,6 +260,91 @@ function toCSV(header,rows){
   return lines.join('\r\n');
 }
 
+/* ================= XLSX reader (no libraries, fully local) ================= */
+function xmlUnescape(s){
+  return s.replace(/&#x([0-9a-fA-F]+);/g,(m,h)=>String.fromCodePoint(parseInt(h,16)))
+          .replace(/&#(\d+);/g,(m,d)=>String.fromCodePoint(parseInt(d,10)))
+          .replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&apos;/g,"'").replace(/&amp;/g,'&')
+          .replace(/_x([0-9A-Fa-f]{4})_/g,(m,h)=>String.fromCharCode(parseInt(h,16)));
+}
+function xmlText(inner){
+  inner=inner.replace(/<rPh\b[\s\S]*?<\/rPh>/g,'');
+  let out='',re=/<t\b[^>]*?(?:\/>|>([\s\S]*?)<\/t>)/g,m;
+  while((m=re.exec(inner))) out+=(m[1]||'');
+  return xmlUnescape(out);
+}
+function unzipEntries(buf){
+  const dv=new DataView(buf), u8=new Uint8Array(buf);
+  let e=-1; for(let i=u8.length-22;i>=Math.max(0,u8.length-65558);i--){ if(dv.getUint32(i,true)===0x06054b50){e=i;break;} }
+  if(e<0) throw new Error('Not a valid .xlsx file (zip directory not found)');
+  const n=dv.getUint16(e+10,true); let p=dv.getUint32(e+16,true);
+  const dec=new TextDecoder(), files={};
+  for(let k=0;k<n;k++){
+    if(dv.getUint32(p,true)!==0x02014b50) break;
+    const method=dv.getUint16(p+10,true), csize=dv.getUint32(p+20,true);
+    const nl=dv.getUint16(p+28,true), xl=dv.getUint16(p+30,true), cl=dv.getUint16(p+32,true), lo=dv.getUint32(p+42,true);
+    const name=dec.decode(u8.subarray(p+46,p+46+nl));
+    files[name]={method:method,csize:csize,lo:lo};
+    p+=46+nl+xl+cl;
+  }
+  return {files:files,u8:u8,dv:dv};
+}
+async function readEntry(z,name){
+  const f=z.files[name]; if(!f) return null;
+  const lo=f.lo, nl=z.dv.getUint16(lo+26,true), xl=z.dv.getUint16(lo+28,true);
+  const data=z.u8.subarray(lo+30+nl+xl, lo+30+nl+xl+f.csize);
+  let bytes;
+  if(f.method===0) bytes=data;
+  else if(f.method===8){
+    if(typeof DecompressionStream==='undefined') throw new Error('This browser can’t open .xlsx files — please use a current Chrome, Edge, Safari or Firefox, or save the file as .csv');
+    const ds=new DecompressionStream('deflate-raw');
+    bytes=new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(ds)).arrayBuffer());
+  } else throw new Error('Unsupported compression in .xlsx');
+  return new TextDecoder('utf-8').decode(bytes);
+}
+function colIndex(ref){ const m=/^([A-Z]+)/.exec(ref); let n=0; for(const ch of m[1]) n=n*26+ch.charCodeAt(0)-64; return n-1; }
+function cleanNum(s){
+  s=String(s).trim(); if(s==='') return '';
+  const x=Number(s); if(!isFinite(x)) return s;
+  if(s.length>13||/e/i.test(s)){ const t=parseFloat(x.toPrecision(13)); return String(t); }
+  return s;
+}
+async function parseXLSX(buf){
+  const z=unzipEntries(buf);
+  const wb=await readEntry(z,'xl/workbook.xml'); if(!wb) throw new Error('Not a valid .xlsx file');
+  const rels=await readEntry(z,'xl/_rels/workbook.xml.rels')||'';
+  const sh=/<sheet\b[^>]*>/.exec(wb); if(!sh) throw new Error('The workbook has no sheets');
+  const rid=/r:id="([^"]+)"/.exec(sh[0]); let target=null;
+  if(rid){ const re=/<Relationship\b[^>]*>/g; let m;
+    while((m=re.exec(rels))){ if(m[0].indexOf('Id="'+rid[1]+'"')>=0){ const t=/Target="([^"]+)"/.exec(m[0]); if(t) target=t[1]; } } }
+  let path=target?(target.charAt(0)==='/'?target.slice(1):'xl/'+target):'xl/worksheets/sheet1.xml';
+  if(!z.files[path]) path='xl/worksheets/sheet1.xml';
+  const sheet=await readEntry(z,path); if(!sheet) throw new Error('Could not find the first worksheet');
+  const ssx=await readEntry(z,'xl/sharedStrings.xml'); const sst=[];
+  if(ssx){ const re=/<si\b[^>]*?(?:\/>|>([\s\S]*?)<\/si>)/g; let m; while((m=re.exec(ssx))) sst.push(xmlText(m[1]||'')); }
+  const rows=[]; const rre=/<row\b[^>]*?(?:\/>|>([\s\S]*?)<\/row>)/g; let rm;
+  while((rm=rre.exec(sheet))){
+    const arr=[]; const cre=/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g; let cm, auto=0;
+    while((cm=cre.exec(rm[1]||''))){
+      const at=cm[1], body=cm[2]||'';
+      const r=/\br="([A-Z]+\d+)"/.exec(at); const ci=r?colIndex(r[1]):auto; auto=ci+1;
+      const t=(/\bt="([^"]+)"/.exec(at)||[])[1]||'n'; let val='';
+      if(t==='s'){ const v=/<v>([\s\S]*?)<\/v>/.exec(body); val=v?(sst[parseInt(v[1],10)]||''):''; }
+      else if(t==='inlineStr'){ val=xmlText(body); }
+      else { const v=/<v>([\s\S]*?)<\/v>/.exec(body); const raw=v?xmlUnescape(v[1]):'';
+        if(t==='b') val=raw==='1'?'TRUE':'FALSE'; else if(t==='str'||t==='e') val=raw; else val=cleanNum(raw); }
+      arr[ci]=val;
+    }
+    for(let k=0;k<arr.length;k++) if(arr[k]===undefined) arr[k]='';
+    rows.push(arr);
+  }
+  const nonEmpty=rows.filter(r=>r.some(v=>String(v).trim()!==''));
+  if(!nonEmpty.length) return {header:[],data:[]};
+  const header=nonEmpty[0].slice(); while(header.length&&String(header[header.length-1]).trim()==='') header.pop();
+  const data=nonEmpty.slice(1).map(r=>{ const o={}; header.forEach((h,j)=>o[h]=r[j]!==undefined?String(r[j]):''); return o; });
+  return {header:header,data:data};
+}
+
 /* ================= UI ================= */
 const COL={INV:'No. Factura',CANT:'Cantidad',PU:'Precio Unitario',SUB:'Subtotal del Concepto',
   DESC:'Descuento del Concepto',TASA:'Tasa',IVA:'IVA del Concepto',TOT:'Total del Concepto'};
@@ -278,16 +363,18 @@ function clearErr(){ errBox.classList.remove('show'); }
 
 function handleFile(file){
   clearErr();
-  if(!/\.csv$/i.test(file.name)){ showErr('Please choose a .csv file',''); return; }
+  const isX=/\.xlsx$/i.test(file.name), isC=/\.csv$/i.test(file.name);
+  if(/\.xls$/i.test(file.name)){ showErr('Old .xls format isn\u2019t supported','<div style="margin-top:6px">Please re-save the file as .xlsx or .csv and try again.</div>'); return; }
+  if(!isX&&!isC){ showErr('Please choose a .csv or .xlsx file',''); return; }
   const reader=new FileReader();
-  reader.onload=e=>{ try{ run(file.name, e.target.result); }
+  reader.onload=async e=>{ try{ const parsed=isX?await parseXLSX(e.target.result):parseCSV(e.target.result); run(file.name, parsed, isX); }
     catch(err){ showErr('Something went wrong while processing', '<div style="margin-top:6px;font-family:var(--mono);font-size:12px">'+err.message+'</div>'); } };
   reader.onerror=()=>showErr("Couldn't read the file",'');
-  reader.readAsText(file,'utf-8');
+  if(isX) reader.readAsArrayBuffer(file); else reader.readAsText(file,'utf-8');
 }
 
-function run(name,text){
-  const parsed=parseCSV(text); const header=parsed.header, data=parsed.data;
+function run(name,parsed,fromXlsx){
+  const header=parsed.header, data=parsed.data;
   const missing=REQ.filter(c=>header.indexOf(c)<0);
   if(missing.length){ showErr('Missing required columns','<div style="margin-top:6px">'+missing.map(m=>'<code style="background:#fff;border:1px solid #eecfcc;padding:1px 5px;border-radius:4px;font-family:var(--mono)">'+m+'</code>').join(' ')+'</div>'); return; }
   if(!data.length){ showErr('The file has no data rows',''); return; }
@@ -304,7 +391,7 @@ function run(name,text){
     } else readyRows.push(R.out[i]);
   });
 
-  const stem=name.replace(/\.csv$/i,'');
+  const stem=name.replace(/\.(csv|xlsx)$/i,'');
   blobs.readyName=stem+'__ready_to_upload.csv';
   blobs.pendName =stem+'__invoice_manually.csv';
   blobs.ready=new Blob([toCSV(header,readyRows)],{type:'text/csv;charset=utf-8'});
@@ -323,6 +410,7 @@ function run(name,text){
   if(R.pendingInv.length){ notes+='<div class="note"><span class="tag b">MANUAL</span><div>Invoices '+R.pendingInv.join(', ')+': every line quantity is a multiple of 2 or 5, so even the invoice total can\u2019t reach zero error at 2 decimals. Exported unchanged, but with the Mail column cleared so an accidental upload can\u2019t email a wrong invoice to the customer \u2014 issue these by hand.</div></div>'; }
   if(R.roundOnlyInv&&R.roundOnlyInv.length){ notes+='<div class="note"><span class="tag i">ROUNDED</span><div>Invoices '+R.roundOnlyInv.join(', ')+': fixed by rounding the discount to 1 decimal only \u2014 unit prices left untouched, and the invoice\u2019s \u2211IVA and \u2211Total stay exactly the same.</div></div>'; }
   if(R.balancedInv.length){ notes+='<div class="note"><span class="tag i">BALANCED</span><div>Invoices '+R.balancedInv.join(', ')+': a few lines got a small unit-price tweak so their IVA cents cancel within the invoice; each invoice\u2019s \u2211IVA and \u2211Total still match the original.</div></div>'; }
+  if(fromXlsx){ notes='<div class="note"><span class="tag i">FORMAT</span><div>Excel input read from the first sheet (header in the first row). Results are exported as CSV, ready for the billing system.</div></div>'+notes; }
   $('notes').innerHTML=notes;
 
   $('dlPend').disabled=!blobs.pend;
