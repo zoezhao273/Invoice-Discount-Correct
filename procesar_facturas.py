@@ -33,6 +33,17 @@ def realize(Tc,C,Dc0):
             if best is None or m<best[0]: best=(m,cand,(Tc+cand)//C)
     return best
 
+def distribute(Ts,tas,V):
+    """把"各行IVA之和"与"发票级IVA"相差的分, 摊到舍入残差最大的行(每行最多挪1分); 不可行返回None"""
+    iv=[ivac(t,tas[k]) for k,t in enumerate(Ts)]; d=V-sum(iv)
+    if d==0: return iv
+    up=[Decimal(iv[k])-Decimal(t)*tas[k] for k,t in enumerate(Ts)]     # >0: 该行IVA被四舍五入"进"了
+    ords=[k for k in range(len(Ts)) if (up[k]>=0 if d<0 else up[k]<=0)]
+    ords.sort(key=(lambda k:(-up[k],-Ts[k])) if d<0 else (lambda k:(up[k],-Ts[k])))
+    if len(ords)<abs(d): return None
+    for k in ords[:abs(d)]: iv[k]+= -1 if d<0 else 1
+    return iv if all(x>=0 for x in iv) else None
+
 def classify(C,Dc):
     """nochange / A(可行级精确) / B(2位下不可行)"""
     if Dc==0 or Dc%10==0: return 'nochange'
@@ -89,10 +100,74 @@ def main(path):
         out.at[i,IVA]=fmt(niva); out.at[i,TOT]=fmt(Tc+niva)
 
     # ---------- 按发票判定与处理 ----------
-    ready_inv=[]; round_only_inv=[]; balanced_inv=[]; pending_inv=[]
+    ready_inv=[]; round_only_inv=[]; balanced_inv=[]; pending_inv=[]; recon_inv=[]
+
+    def reconcile(idx):
+        """发票级IVA对账: 文件各行IVA之和 与 round(∑税基×税率) 不一致(舍入漂移)时, 保持∑Total与原文件一致,
+        税基挪到唯一满足 S+round(S×税率)=∑Total 的 S, IVA差的那1分放到舍入残差最大的行。"""
+        ms=[meta[i] for i in idx]
+        sumT=sum(m['T'] for m in ms); sumIVAf=sum(m['ivaF'] for m in ms); sumTot=sum(m['totF'] for m in ms)
+        t0=ms[0]['tasa']
+        if any(m['tasa']!=t0 for m in ms): return None
+        S=None
+        for d in (0,1,-1,2,-2,3,-3):
+            if sumT+d+ivac(sumT+d,t0)==sumTot: S=sumT+d; break
+        if S is None: return None
+        V=ivac(S,t0)
+        if S==sumT and V==sumIVAf: return None            # 文件本身一致 -> 走下面的常规逻辑
+        tas=[m['tasa'] for m in ms]
+        # (1) 仅舍入折扣, 单价不动
+        roDc=[(m['Dc']+5)//10*10 for m in ms]; roT=[m['C']*m['PUc']-roDc[k] for k,m in enumerate(ms)]
+        if sum(roT)==S and all(d>=0 for d in roDc) and all(t>=0 for t in roT):
+            iv=distribute(roT,tas,V)
+            if iv:
+                for k,i in enumerate(idx):
+                    out.at[i,DESC]=fmt(roDc[k]); out.at[i,IVA]=fmt(iv[k]); out.at[i,TOT]=fmt(roT[k]+iv[k])
+                return 'round'
+        # (2) 只对需要修正的行调价平衡, 其余行不动
+        vary=[m['cls']!='nochange' for m in ms]
+        vl=[k for k in range(len(idx)) if vary[k]]
+        fixedT=sum(ms[k]['T'] for k in range(len(idx)) if not vary[k])
+        cands=[]
+        for k in vl:
+            m=ms[k]
+            a=[m['T']+d for d in range(-WINDOW,WINDOW+1) if (m['T']+d)>=0 and (m['T']+d)%m['g']==0 and realize(m['T']+d,m['C'],m['Dc'])]
+            a.sort(key=lambda t:abs(t-m['T'])); cands.append(a)
+        if any(not a for a in cands): return None
+        best=[None,10**18]
+        def dfs(j,sT,dist,ch):
+            if dist*10>=best[1]: return
+            if j==len(vl):
+                if sT+fixedT!=S: return
+                Ts=[]; vi=0
+                for k in range(len(idx)):
+                    if vary[k]: Ts.append(ch[vi]); vi+=1
+                    else: Ts.append(ms[k]['T'])
+                iv=distribute(Ts,tas,V)
+                if not iv: return
+                cost=dist*10+sum(abs(iv[k]-ivac(Ts[k],tas[k])) for k in range(len(idx)))
+                if cost<best[1]: best[0]=(Ts,iv); best[1]=cost
+                return
+            for t in cands[j]: dfs(j+1,sT+t,dist+abs(t-ms[vl[j]]['T']),ch+[t])
+        dfs(0,0,0,[])
+        if best[0] is None: return None
+        Ts,iv=best[0]
+        for k,i in enumerate(idx):
+            if vary[k]:
+                res=realize(Ts[k],ms[k]['C'],ms[k]['Dc'])
+                out.at[i,PU]=fmt(res[2]); out.at[i,DESC]=fmt(res[1]); out.at[i,SUB]=fmt(res[2]*ms[k]['C'])
+                out.at[i,IVA]=fmt(iv[k]); out.at[i,TOT]=fmt(Ts[k]+iv[k])
+            elif iv[k]!=ms[k]['ivaF']:
+                out.at[i,IVA]=fmt(iv[k]); out.at[i,TOT]=fmt(Ts[k]+iv[k])
+        return 'balanced'
     for inv in dict.fromkeys(df[INV]):
         idx=[i for i in df.index if df.loc[i,INV]==inv]
         has_B=any(meta[i]['cls']=='B' for i in idx)
+        if any(meta[i]['cls']!='nochange' for i in idx):
+            rc=reconcile(idx)
+            if rc:
+                ready_inv.append(inv); recon_inv.append(inv)
+                (round_only_inv if rc=='round' else balanced_inv).append(inv); continue
         if not has_B:
             # 干净发票: A行税基精确不变, 折扣自动挪到最近合法1位小数(挑选逻辑在realize内, 含"不为负"闸), 其余行不动
             for i in idx:
@@ -148,6 +223,7 @@ def main(path):
     print(f"\n可上传 (∑IVA、∑Total 每张零误差): {len(ready_inv)} 张 / {len(ready)} 行  -> {stem}__lista_para_subir.csv")
     print(f"  其中仅折扣舍入、单价不动: {len(round_only_inv)} 张 {sorted(round_only_inv,key=str)}")
     print(f"  其中调价平衡救回:        {len(balanced_inv)} 张 {sorted(balanced_inv,key=str)}")
+    if recon_inv: print(f"  其中按发票级IVA对账(∑Total不变, ∑IVA=round(∑税基×税率)): {sorted(recon_inv,key=str)}")
     print(f"待处理 (2位下无解, 原样保留·已清空Mail): {len(pending_inv)} 张 / {len(pend)} 行  -> {stem}__pendiente.csv")
     if pending_inv: print(f"  待处理发票: {sorted(pending_inv,key=str)}")
 

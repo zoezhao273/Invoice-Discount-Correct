@@ -191,6 +191,18 @@ function balance(lines,W){ W=W||60;
   })(0,0,0,0);
   return bestCombo;
 }
+/* Spread the cents between the sum of per-line IVA and the invoice-level IVA over the lines with the
+   largest rounding residual (each line moves at most 1 cent). Returns per-line IVA or null. */
+function distribute(Ts,tas,V){
+  const iv=Ts.map((t,k)=>ivac(t,tas[k])); let d=V-iv.reduce((a,b)=>a+b,0);
+  if(d===0) return iv;
+  const up=Ts.map((t,k)=>(iv[k]*tas[k].den - t*tas[k].num)/tas[k].den);   // >0: rounded up
+  const ord=Ts.map((_,k)=>k).filter(k=> d<0 ? up[k]>=0 : up[k]<=0);
+  ord.sort((a,b)=> d<0 ? (up[b]-up[a])||(Ts[b]-Ts[a]) : (up[a]-up[b])||(Ts[b]-Ts[a]));
+  if(ord.length<Math.abs(d)) return null;
+  for(let j=0;j<Math.abs(d);j++) iv[ord[j]]+=(d<0?-1:1);
+  return iv.every(x=>x>=0)?iv:null;
+}
 function processRows(rows,COL){
   const INV=COL.INV,CANT=COL.CANT,PU=COL.PU,SUB=COL.SUB,DESC=COL.DESC,TASA=COL.TASA,IVA=COL.IVA,TOT=COL.TOT;
   const out=rows.map(r=>Object.assign({},r));
@@ -203,7 +215,7 @@ function processRows(rows,COL){
   });
   const meta=rows.map(r=>{ const C=Math.round(parseCents(r[CANT])/100),PUc=parseCents(r[PU]),Dc=parseCents(r[DESC]),
     tasa=parseTasa(r[TASA]);
-    return {C:C,PUc:PUc,Dc:Dc,tasa:tasa,T:C*PUc-Dc,g:gcd(10,C),ivaF:parseCents(r[IVA]),cls:classify(C,Dc)};
+    return {C:C,PUc:PUc,Dc:Dc,tasa:tasa,T:C*PUc-Dc,g:gcd(10,C),ivaF:parseCents(r[IVA]),totF:parseCents(r[TOT]),cls:classify(C,Dc)};
   });
   function applyLine(i,Tc){ const m=meta[i],res=realize(Tc,m.C,m.Dc),niva=ivac(Tc,m.tasa);
     out[i][PU]=centsToStr(res.pu); out[i][DESC]=centsToStr(res.dc); out[i][SUB]=centsToStr(res.pu*m.C);
@@ -211,8 +223,56 @@ function processRows(rows,COL){
   }
   const order=[],groups={};
   rows.forEach((r,i)=>{ const v=r[INV]; if(!(v in groups)){groups[v]=[];order.push(v);} groups[v].push(i); });
-  const readyInv=[],roundOnlyInv=[],balancedInv=[],pendingInv=[];
+  const readyInv=[],roundOnlyInv=[],balancedInv=[],pendingInv=[],reconInv=[];
+  /* Invoice-level IVA reconciliation. The invoice IVA is round(sum of tax bases x rate). If the file's per-line IVA
+     sum differs from that (rounding drift), keep sum(Total) exactly as in the file and move to the unique base S
+     with S + round(S x rate) = sum(Total); the IVA cent difference goes on the line(s) with the largest rounding residual. */
+  function reconcile(idx){
+    const sumT=idx.reduce((s,i)=>s+meta[i].T,0), sumIVAf=idx.reduce((s,i)=>s+meta[i].ivaF,0), sumTot=idx.reduce((s,i)=>s+meta[i].totF,0);
+    const t0=meta[idx[0]].tasa;
+    if(!idx.every(i=>meta[i].tasa.num*t0.den===t0.num*meta[i].tasa.den)) return null;
+    let S=null; for(const d of [0,1,-1,2,-2,3,-3]){ const s=sumT+d; if(s+ivac(s,t0)===sumTot){S=s;break;} }
+    if(S===null) return null;
+    const V=ivac(S,t0);
+    if(S===sumT && V===sumIVAf) return null;           // file already consistent: regular logic below
+    const tas=idx.map(i=>meta[i].tasa);
+    // (1) round-only: unit prices untouched
+    const roDc=idx.map(i=>Math.round(meta[i].Dc/10)*10), roT=idx.map((i,k)=>meta[i].C*meta[i].PUc-roDc[k]);
+    if(roT.reduce((a,b)=>a+b,0)===S && roDc.every(d=>d>=0) && roT.every(t=>t>=0)){
+      const iv=distribute(roT,tas,V);
+      if(iv){ idx.forEach((i,k)=>{ out[i][DESC]=centsToStr(roDc[k]); out[i][IVA]=centsToStr(iv[k]); out[i][TOT]=centsToStr(roT[k]+iv[k]); }); return 'round'; }
+    }
+    // (2) price balancing on the lines that need a fix; other lines stay as they are
+    const vary=idx.map(i=>meta[i].cls!=='nochange');
+    let fixedT=0,fixedV=0; const vl=[];
+    idx.forEach((i,k)=>{ if(vary[k]) vl.push(k); else { fixedT+=meta[i].T; fixedV+=ivac(meta[i].T,meta[i].tasa); } });
+    const W=60, cands=vl.map(k=>{ const m=meta[idx[k]], a=[];
+      for(let d=-W;d<=W;d++){ const t=m.T+d; if(t>=0 && t%m.g===0 && realize(t,m.C,m.Dc)) a.push(t); }
+      a.sort((x,y)=>Math.abs(x-m.T)-Math.abs(y-m.T)); return a; });
+    if(cands.some(a=>a.length===0)) return null;
+    let best=null,bestCost=Infinity; const ch=new Array(vl.length);
+    (function dfs(j,sT,dist){ if(dist*10>=bestCost) return;
+      if(j===vl.length){ if(sT+fixedT!==S) return;
+        const Ts=idx.map(()=>0); let vi=0; idx.forEach((i,k)=>{ Ts[k]= vary[k]? ch[vi++] : meta[i].T; });
+        const iv=distribute(Ts,tas,V); if(!iv) return;
+        let tw=0; iv.forEach((x,k)=>{ tw+=Math.abs(x-ivac(Ts[k],tas[k])); });
+        const cost=dist*10+tw; if(cost<bestCost){ bestCost=cost; best={Ts:Ts,iv:iv}; } return; }
+      for(const t of cands[j]){ ch[j]=t; dfs(j+1,sT+t,dist+Math.abs(t-meta[idx[vl[j]]].T)); }
+    })(0,0,0);
+    if(!best) return null;
+    idx.forEach((i,k)=>{
+      if(vary[k]){ const res=realize(best.Ts[k],meta[i].C,meta[i].Dc);
+        out[i][PU]=centsToStr(res.pu); out[i][DESC]=centsToStr(res.dc); out[i][SUB]=centsToStr(res.pu*meta[i].C);
+        out[i][IVA]=centsToStr(best.iv[k]); out[i][TOT]=centsToStr(best.Ts[k]+best.iv[k]); }
+      else if(best.iv[k]!==meta[i].ivaF){ out[i][IVA]=centsToStr(best.iv[k]); out[i][TOT]=centsToStr(best.Ts[k]+best.iv[k]); }
+    });
+    return 'balanced';
+  }
   for(const v of order){ const idx=groups[v], hasB=idx.some(i=>meta[i].cls==='B');
+    if(idx.some(i=>meta[i].cls!=='nochange')){
+      const rc=reconcile(idx);
+      if(rc){ readyInv.push(v); reconInv.push(v); (rc==='round'?roundOnlyInv:balancedInv).push(v); continue; }
+    }
     if(!hasB){ idx.forEach(i=>{ if(meta[i].cls==='A') applyLine(i,meta[i].T); }); readyInv.push(v); continue; }
     // Try round-only first: round each discount to 1 decimal, leave unit prices untouched.
     // Accept only if the invoice's total IVA and total Total both stay exactly equal.
@@ -234,7 +294,7 @@ function processRows(rows,COL){
     if(combo){ lines.forEach((l,k)=>applyLine(l.i,combo[k])); balancedInv.push(v); readyInv.push(v); }
     else pendingInv.push(v);
   }
-  return {out:out,anomalies:anomalies,readyInv:readyInv,roundOnlyInv:roundOnlyInv,balancedInv:balancedInv,pendingInv:pendingInv,groups:groups};
+  return {out:out,anomalies:anomalies,readyInv:readyInv,roundOnlyInv:roundOnlyInv,balancedInv:balancedInv,pendingInv:pendingInv,reconInv:reconInv,groups:groups};
 }
 
 /* ================= CSV parse / build ================= */
@@ -407,6 +467,7 @@ function run(name,parsed,fromXlsx){
 
   let notes='';
   if(R.anomalies.length){ notes+='<div class="note"><span class="tag w">CHECK</span><div>The file has '+R.anomalies.length+' rows with arithmetic mismatches (rows '+R.anomalies.map(a=>a.row).join(', ')+'). Worth checking at the source. Where the invoice is processable, the tool recomputes them from quantity \u00D7 unit price.</div></div>'; }
+  if(R.reconInv&&R.reconInv.length){ notes+='<div class="note"><span class="tag i">IVA</span><div>Invoices '+R.reconInv.join(', ')+': the file\u2019s per-line IVA added up to a different cent than IVA on the invoice base. \u2211Total is kept exactly as in the file, the tax base moves by 1 cent where needed, and \u2211IVA is set to round(\u2211base \u00D7 rate); the 1-cent difference sits on the line with the largest rounding residual.</div></div>'; }
   if(R.pendingInv.length){ notes+='<div class="note"><span class="tag b">MANUAL</span><div>Invoices '+R.pendingInv.join(', ')+': every line quantity is a multiple of 2 or 5, so even the invoice total can\u2019t reach zero error at 2 decimals. Exported unchanged, but with the Mail column cleared so an accidental upload can\u2019t email a wrong invoice to the customer \u2014 issue these by hand.</div></div>'; }
   if(R.roundOnlyInv&&R.roundOnlyInv.length){ notes+='<div class="note"><span class="tag i">ROUNDED</span><div>Invoices '+R.roundOnlyInv.join(', ')+': fixed by rounding the discount to 1 decimal only \u2014 unit prices left untouched, and the invoice\u2019s \u2211IVA and \u2211Total stay exactly the same.</div></div>'; }
   if(R.balancedInv.length){ notes+='<div class="note"><span class="tag i">BALANCED</span><div>Invoices '+R.balancedInv.join(', ')+': a few lines got a small unit-price tweak so their IVA cents cancel within the invoice; each invoice\u2019s \u2211IVA and \u2211Total still match the original.</div></div>'; }
